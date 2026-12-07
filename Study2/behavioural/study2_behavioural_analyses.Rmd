@@ -1,0 +1,633 @@
+---
+title: "Study 2: Behavioural Analyses"
+subtitle: "A computational model of how humans adaptively use automated decision aids"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+This document reproduces all behavioural results for Study 2:
+
+| Section | Manuscript / Supplementary Materials |
+|---|---|
+| 2. Data cleaning | Exclusion rates (Supplement, Study 2) |
+| 2.5 Data for modelling | Creates `../modeling/data/EMCdats.RData` used by the model-fitting scripts |
+| 4. Model Set 1 – accuracy | Figure 11 (left); Tables S13–S15 |
+| 4. Model Set 1 – RTs | Figure 11 (right); Tables S16–S18 |
+| 5. Model Set 2 – accuracy | Figure 12 (top); Tables S19–S24 |
+| 5. Model Set 2 – RTs | Figure 12 (bottom); Tables S25–S29 |
+
+Input: `data/study2_raw_data.csv` (final sample of 96 participants; see `data/codebook_study2.md`).
+Output: figures are saved to `figures/`; the modelling data set is saved to `../modeling/data/EMCdats.RData`.
+
+```{r setup, message = FALSE, warning = FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+
+library(tidyverse)
+library(lme4)      # (generalised) linear mixed-effects models
+library(car)       # Wald chi-square tests: Anova(type = "II")
+library(emmeans)   # follow-up contrasts
+library(patchwork) # combine figure panels
+library(knitr)     # tables
+
+dir.create("figures", showWarnings = FALSE)
+```
+
+# 1. Helper functions
+
+```{r functions}
+# Means and within-subject standard errors (Cousineau, 2005, with the
+# Morey, 2008, correction).
+#   dats    : trial-level data
+#   dv      : dependent variable (e.g., "correct", "RT")
+#   svar    : participant identifier column
+#   factors : grouping factors
+get_MSEs_ws <- function(dats, dv, svar, factors) {
+
+  dv_   <- sym(dv)
+  svar_ <- sym(svar)
+
+  # Participant-level condition means
+  dats_s <- dats %>%
+    group_by(across(all_of(c(svar, factors)))) %>%
+    summarise(dv = mean({{ dv_ }}), .groups = "drop")
+
+  # Remove between-participant variability (Cousineau, 2005)
+  dats_s <- dats_s %>%
+    group_by({{ svar_ }}) %>%
+    mutate(Smean = mean(dv), diffs = dv - Smean) %>%
+    ungroup()
+
+  # Number of conditions, used for the Morey (2008) correction
+  M <- prod(sapply(factors, function(f) nlevels(factor(dats_s[[f]]))))
+
+  dats_s %>%
+    group_by(across(all_of(factors))) %>%
+    summarise(
+      mean = mean(dv),
+      se   = sqrt(var(diffs) * M / (M - 1) / length(diffs)),
+      .groups = "drop"
+    )
+}
+
+# Means and between-subject standard errors (SD of participant means / sqrt(n)),
+# used for comparisons involving the between-subjects factor (drop condition).
+get_MSEs_bs <- function(dats, dv, svar, factors) {
+  dv_ <- sym(dv)
+  dats %>%
+    group_by(across(all_of(c(svar, factors)))) %>%
+    summarise(dv = mean({{ dv_ }}), .groups = "drop") %>%
+    group_by(across(all_of(factors))) %>%
+    summarise(mean = mean(dv), se = sd(dv) / sqrt(n()), .groups = "drop")
+}
+
+# APA-style p values: three decimals, no leading zero, "< .001" for very small values
+format_p <- function(p) {
+  ifelse(p < .001, "< .001", sub("^0\\.", ".", sprintf("%.3f", p)))
+}
+
+# Format a car::Anova() table (Wald chi-square tests)
+make_model_table <- function(model_summary) {
+  model_table <- data.frame(
+    Effect = rownames(model_summary),
+    df     = model_summary$Df,
+    Chisq  = sprintf("%.2f", model_summary$Chisq),
+    p      = format_p(model_summary$`Pr(>Chisq)`)
+  )
+  kable(model_table, row.names = FALSE)
+}
+
+# Format an emmeans contrast table (z and Bonferroni-adjusted p)
+make_contrast_table <- function(contrast_obj) {
+  tab <- as.data.frame(summary(contrast_obj))
+  tab$z.ratio <- sprintf("%.2f", tab$z.ratio)
+  tab$p.value <- format_p(tab$p.value)
+  tab <- tab %>% select(-any_of(c("estimate", "SE", "df")))
+  kable(tab, row.names = FALSE)
+}
+
+# Print descriptives with two decimals
+print_desc <- function(desc, digits = 2) kable(desc, digits = digits)
+
+# Shared figure style (Figures 11 and 12)
+plot_text_size  <- 24
+plot_point_size <- 6
+
+gg_set <- list(
+  theme_bw() +
+    theme(
+      text         = element_text(size = plot_text_size, colour = "black"),
+      legend.position = "top",
+      panel.grid   = element_blank(),
+      axis.title   = element_text(size = plot_text_size, colour = "black"),
+      axis.text    = element_text(size = plot_text_size, colour = "black"),
+      legend.title = element_text(size = plot_text_size, colour = "black"),
+      legend.text  = element_text(size = plot_text_size, colour = "black")
+    ),
+  scale_color_manual(values = c("#953984", "#FFC82D")),  # purple, yellow
+  scale_shape_manual(values = c(16, 17))  # solid circle, solid triangle
+)
+
+geoms_style <- function(group_var) {
+  list(
+    geom_line(aes(group = .data[[group_var]], col = .data[[group_var]]),
+              linetype = 2, linewidth = 1.1),                       # dashed lines
+    geom_errorbar(aes(ymin = mean - se, ymax = mean + se, col = .data[[group_var]]),
+                  width = 0.2, linewidth = 1.1),                     # error bars with caps
+    geom_point(aes(col = .data[[group_var]], shape = .data[[group_var]]),
+               size = plot_point_size)
+  )
+}
+```
+
+# 2. Data cleaning
+
+## 2.1 Load raw data
+
+Each row is one trial. Variables are described in `data/codebook_study2.md`.
+
+```{r load-data}
+raw_original <- read.csv("data/study2_raw_data.csv",
+                         colClasses = c(ppt = "character"))
+
+n_distinct(raw_original$ppt)  # 96 participants (final sample)
+```
+
+For the behavioural analyses, variables and levels are renamed to the terms used in the manuscript.
+
+```{r rename-variables}
+raw <- raw_original %>%
+  transmute(
+    participant       = ppt,
+    block             = block,                 # 1 = first block, 2 = second block
+    block_type        = dplyr::recode(cond, MANUAL = "Manual", AUTO = "Automation"),
+    trial             = trialnum,
+    reliability       = dplyr::recode(relblock, HIGH = "High", LOW = "Low", MANUAL = "Manual"),
+    phase             = dplyr::recode(phase, PRE = "Initial", DROP = "Drop", POST = "Recovery"),
+    automation_status = case_when(cond == "MANUAL" ~ "Manual",
+                                  failtrial        ~ "Incorrect advice",
+                                  TRUE             ~ "Correct advice"),
+    stimulus_type     = dplyr::recode(stimulus, c = "Conflict", n = "Non-conflict"),
+    response          = dplyr::recode(R, C = "Conflict", N = "Non-conflict"),
+    RT                = RT,
+    drop_condition    = dplyr::recode(drop_cond, Large = "Large Drop", Small = "Small Drop"),
+    correct           = response == stimulus_type   # NA for non-responses
+  )
+```
+
+## 2.2 Exclusions
+
+No participants are excluded in this script. Three tested participants were excluded before the
+data were compiled (see Participants section and `data/codebook_study2.md`).
+
+Non-responses and fast responses (< 0.2 s) were excluded, as well as the first trial of each block.
+
+```{r exclusion-rates}
+data.frame(
+  non_responses_percent  = round(100 * mean(is.na(raw$response)), 2),
+  fast_responses_percent = round(100 * mean(raw$RT < 0.2, na.rm = TRUE), 2)
+)
+```
+
+## 2.3 Reliability stages
+
+Reliability phases are fixed by design: initial (trials 1–220, 90%), drop (221–360, 50% or 70%),
+and recovery (361–580, 90%). Each phase is split into an early and a late stage of equal length.
+
+```{r stages}
+dat <- raw %>%
+  mutate(stage = cut(trial,
+                     breaks = c(1, 110, 220, 290, 360, 470, 580),
+                     labels = c("Early Initial", "Late Initial", "Early Drop",
+                                "Late Drop", "Early Recovery", "Late Recovery"),
+                     include.lowest = TRUE, right = TRUE))
+
+# Check: stages are nested within phases
+dat %>% count(phase, stage)
+```
+
+## 2.4 Analysis data sets
+
+**Model Set 1** uses both blocks. **Model Set 2** uses the automation block only.
+
+```{r data-sets}
+analysed <- dat %>%
+  filter(trial > 1, !is.na(response), RT > 0.2) %>%
+  mutate(
+    participant        = factor(participant),
+    automation_status  = factor(automation_status,
+                                levels = c("Manual", "Correct advice", "Incorrect advice")),
+    stimulus_type      = factor(stimulus_type, levels = c("Conflict", "Non-conflict")),
+    drop_condition     = factor(drop_condition, levels = c("Large Drop", "Small Drop"))
+  )
+
+set1 <- analysed
+
+set2 <- analysed %>%
+  filter(block_type == "Automation") %>%
+  mutate(advice_correctness = factor(automation_status,
+                                     levels = c("Correct advice", "Incorrect advice")))
+
+nrow(set1)
+nrow(set2)
+```
+
+## 2.5 Data for computational modelling
+
+The model-fitting scripts (`../modeling/`) use the original variable names required by EMC2
+(`subjects`, `R`, `rt`) and by the model design (`S`, `cond`, `failtrial`, `relblock`, `phase`,
+`block`, `trialnum`, `drop_cond`). All trials are kept here, as in Study 1. Fast responses
+(< 0.2 s) and non-responses are removed in the model-fitting data preparation
+(`../modeling/R/prepare_data.R`), after the trial-progression covariate has been computed.
+
+```{r data-modelling}
+EMCdats <- raw_original %>%
+  transmute(
+    subjects  = factor(ppt, levels = as.character(sort(unique(as.numeric(ppt))))),
+    block     = factor(block, levels = c(1, 2), labels = c("one", "two")),
+    cond      = factor(cond),        # AUTO, MANUAL
+    relblock  = relblock,
+    phase     = phase,
+    failtrial = factor(failtrial, levels = c(FALSE, TRUE), labels = c("nonf", "fail")),
+    trialnum  = trialnum,
+    S         = factor(stimulus, levels = c("n", "c")),
+    R         = factor(R, levels = c("C", "N")),
+    rt        = RT,
+    drop_cond = drop_cond
+  )
+
+str(EMCdats)
+
+dir.create("../modeling/data", recursive = TRUE, showWarnings = FALSE)
+save(EMCdats, file = "../modeling/data/EMCdats.RData")
+```
+
+# 3. Analysis approach
+
+* As in Study 1: accuracy was analysed with generalised linear mixed-effects models (probit link),
+  and RTs of correct responses with linear mixed-effects models on log-transformed RTs.
+* All models include a random intercept for participants.
+* Both accuracy models use the bobyqa optimizer (maximum 100,000 function evaluations).
+* Fixed effects are tested with Wald chi-square tests (type II); follow-up contrasts use `emmeans`
+  with Bonferroni adjustment.
+* Descriptive means are shown with within-subject SEs (Morey, 2008), except for comparisons
+  involving drop condition, which use between-subject SEs.
+
+# 4. Model Set 1: Overall effects of decision-aid advice
+
+Factors: automation status (manual, correct advice, incorrect advice) × stimulus type (conflict, non-conflict).
+
+## 4.1 Accuracy
+
+```{r set1-acc-model}
+acc_m1 <- glmer(correct ~ automation_status * stimulus_type + (1 | participant),
+                data    = set1,
+                family  = binomial(link = "probit"),
+                control = glmerControl(optimizer = "bobyqa",
+                                       optCtrl = list(maxfun = 100000)))
+```
+
+**Table S13.** Wald chi-square tests for accuracy.
+
+```{r tableS13}
+make_model_table(Anova(acc_m1, type = "II"))
+```
+
+**Table S14.** Follow-up contrasts for the main effect of automation status on accuracy.
+
+```{r tableS14}
+acc_m1_status_em <- emmeans(acc_m1, specs = ~ automation_status, weights = "cells")
+make_contrast_table(contrast(acc_m1_status_em, method = "pairwise", adjust = "bonferroni"))
+```
+
+**Table S15.** Follow-up contrasts for the automation status × stimulus type interaction on accuracy.
+
+```{r tableS15}
+# Order of the estimated marginal means:
+# 1 Manual-Conflict, 2 Correct-Conflict, 3 Incorrect-Conflict,
+# 4 Manual-Non-conflict, 5 Correct-Non-conflict, 6 Incorrect-Non-conflict
+acc_m1_em <- emmeans(acc_m1, specs = ~ automation_status * stimulus_type, weights = "cells")
+
+M_AC_Conflict    <- c(1, -1,  0, 0,  0,  0)
+M_AI_Conflict    <- c(1,  0, -1, 0,  0,  0)
+M_AC_Nonconflict <- c(0,  0,  0, 1, -1,  0)
+M_AI_Nonconflict <- c(0,  0,  0, 1,  0, -1)
+
+set1_interaction_contrasts <- list(
+  "Manual vs. Correct Advice (C)"       = M_AC_Conflict,
+  "Manual vs. Incorrect Advice (C)"     = M_AI_Conflict,
+  "Manual vs. Correct Advice (N)"       = M_AC_Nonconflict,
+  "Manual vs. Incorrect Advice (N)"     = M_AI_Nonconflict,
+  "Manual vs. Correct Advice (C - N)"   = M_AC_Conflict - M_AC_Nonconflict,
+  "Manual vs. Incorrect Advice (C - N)" = M_AI_Conflict - M_AI_Nonconflict
+)
+
+make_contrast_table(contrast(acc_m1_em, method = set1_interaction_contrasts,
+                             adjust = "bonferroni"))
+```
+
+Descriptive statistics (accuracy):
+
+```{r set1-acc-desc}
+print_desc(get_MSEs_ws(set1, "correct", "participant", c("automation_status", "stimulus_type")), digits = 3)
+print_desc(get_MSEs_ws(set1, "correct", "participant", "automation_status"), digits = 3)
+print_desc(get_MSEs_ws(set1, "correct", "participant", "stimulus_type"), digits = 3)
+```
+
+## 4.2 RTs (correct responses)
+
+```{r set1-rt-model}
+set1_correct <- set1 %>% filter(correct)
+
+rt_m1 <- lmer(log(RT) ~ automation_status * stimulus_type + (1 | participant),
+              data = set1_correct)
+
+# Residual check of the log transformation
+qqnorm(resid(rt_m1)); qqline(resid(rt_m1))
+```
+
+**Table S16.** Wald chi-square tests for RTs.
+
+```{r tableS16}
+make_model_table(Anova(rt_m1, type = "II"))
+```
+
+**Table S17.** Follow-up contrasts for the main effect of automation status on RTs.
+
+```{r tableS17}
+rt_m1_status_em <- emmeans(rt_m1, specs = ~ automation_status, weights = "cells")
+make_contrast_table(contrast(rt_m1_status_em, method = "pairwise", adjust = "bonferroni"))
+```
+
+**Table S18.** Follow-up contrasts for the automation status × stimulus type interaction on RTs.
+
+```{r tableS18}
+rt_m1_em <- emmeans(rt_m1, specs = ~ automation_status * stimulus_type, weights = "cells")
+make_contrast_table(contrast(rt_m1_em, method = set1_interaction_contrasts,
+                             adjust = "bonferroni"))
+```
+
+Descriptive statistics (RT, seconds):
+
+```{r set1-rt-desc}
+print_desc(get_MSEs_ws(set1_correct, "RT", "participant", c("automation_status", "stimulus_type")))
+print_desc(get_MSEs_ws(set1_correct, "RT", "participant", "automation_status"))
+print_desc(get_MSEs_ws(set1_correct, "RT", "participant", "stimulus_type"))
+```
+
+## 4.3 Figure 11: Accuracy (Left) and RTs (Right) by Automation Status and Stimulus
+
+```{r figure11, fig.width = 16, fig.height = 6}
+status_labels <- c("Manual", "Correct\nAdvice", "Incorrect\nAdvice")
+
+fig11_acc_data <- get_MSEs_ws(set1, "correct", "participant",
+                              c("automation_status", "stimulus_type"))
+fig11_rt_data  <- get_MSEs_ws(set1_correct, "RT", "participant",
+                              c("automation_status", "stimulus_type"))
+
+fig11_acc <- ggplot(fig11_acc_data, aes(automation_status, mean)) +
+  geoms_style("stimulus_type") +
+  labs(x = "Automation Status", y = "Accuracy",
+       col = "Stimulus", shape = "Stimulus") +
+  scale_x_discrete(labels = status_labels) +
+  gg_set
+
+fig11_rt <- ggplot(fig11_rt_data, aes(automation_status, mean)) +
+  geoms_style("stimulus_type") +
+  labs(x = "Automation Status", y = "Response Time (s)",
+       col = "Stimulus", shape = "Stimulus") +
+  scale_x_discrete(labels = status_labels) +
+  gg_set
+
+figure11 <- fig11_acc + fig11_rt +
+  plot_layout(ncol = 2, guides = "collect") &
+  theme(legend.position = "top")
+
+figure11
+ggsave("figures/Figure11_accuracy_RT_by_status_stimulus.png", figure11,
+       width = 16, height = 6, dpi = 300)
+```
+
+# 5. Model Set 2: Effect of reliability drop and recovery
+
+Factors: reliability stage (early/late initial, early/late drop, early/late recovery) ×
+advice correctness (correct, incorrect) × drop condition (large drop, small drop).
+Automation block only.
+
+Order of the estimated marginal means used for the contrasts below:
+advice correctness varies fastest, then drop condition, then reliability stage.
+
+## 5.1 Accuracy
+
+```{r set2-acc-model}
+acc_m2 <- glmer(correct ~ stage * advice_correctness * drop_condition + (1 | participant),
+                data    = set2,
+                family  = binomial(link = "probit"),
+                control = glmerControl(optimizer = "bobyqa",
+                                       optCtrl = list(maxfun = 100000)))
+```
+
+**Table S19.** Wald chi-square tests for accuracy.
+
+```{r tableS19}
+make_model_table(Anova(acc_m2, type = "II"))
+```
+
+**Table S20.** Follow-up contrasts for the reliability stage × advice correctness interaction on
+accuracy: the advice-correctness effect (correct − incorrect advice) is computed within each stage
+(averaged over drop conditions) and compared between stages.
+
+```{r tableS20}
+# Order: advice correctness (Correct, Incorrect) within each of the six stages
+advice_effect_by_stage <- list(
+  "Early Initial"  = c(1, -1, 0,  0, 0,  0, 0,  0, 0,  0, 0,  0),
+  "Late Initial"   = c(0,  0, 1, -1, 0,  0, 0,  0, 0,  0, 0,  0),
+  "Early Drop"     = c(0,  0, 0,  0, 1, -1, 0,  0, 0,  0, 0,  0),
+  "Late Drop"      = c(0,  0, 0,  0, 0,  0, 1, -1, 0,  0, 0,  0),
+  "Early Recovery" = c(0,  0, 0,  0, 0,  0, 0,  0, 1, -1, 0,  0),
+  "Late Recovery"  = c(0,  0, 0,  0, 0,  0, 0,  0, 0,  0, 1, -1)
+)
+
+acc_m2_advice_stage_em <- emmeans(acc_m2, specs = ~ advice_correctness * stage, weights = "cells")
+acc_m2_advice_effects  <- contrast(acc_m2_advice_stage_em, method = advice_effect_by_stage)
+
+make_contrast_table(contrast(acc_m2_advice_effects, "pairwise", adjust = "bonferroni"))
+```
+
+**Table S21.** Follow-up contrast for the advice correctness × drop condition interaction on
+accuracy: (correct − incorrect advice) in the large-drop minus the small-drop condition.
+
+```{r tableS21}
+# Order: (Correct, Large), (Incorrect, Large), (Correct, Small), (Incorrect, Small)
+acc_m2_advice_drop_em <- emmeans(acc_m2, specs = ~ advice_correctness * drop_condition,
+                                 weights = "cells")
+
+make_contrast_table(contrast(acc_m2_advice_drop_em,
+                             method = list("LD vs. SD: Correct - Incorrect" = c(1, -1, -1, 1)),
+                             adjust = "bonferroni"))
+```
+
+**Table S22.** Accuracy contrasts of the advice-correctness effect between drop conditions within
+each reliability stage.
+
+```{r tableS22}
+# Order: advice correctness within drop condition within stage (24 cells)
+acc_m2_em <- emmeans(acc_m2, specs = ~ advice_correctness * drop_condition * stage,
+                     weights = "cells")
+
+stage_names <- c("Early Initial", "Late Initial", "Early Drop",
+                 "Late Drop", "Early Recovery", "Late Recovery")
+
+# (Correct - Incorrect)_Large - (Correct - Incorrect)_Small, within each stage
+did_by_stage <- setNames(lapply(0:5, function(k) {
+  v <- rep(0, 24); v[4 * k + 1:4] <- c(1, -1, -1, 1); v
+}), stage_names)
+
+make_contrast_table(contrast(acc_m2_em, method = did_by_stage, adjust = "bonferroni"))
+```
+
+**Table S23.** Accuracy contrasts between drop conditions (large − small) within each
+advice-correctness level and reliability stage.
+
+```{r tableS23}
+large_vs_small <- list()
+for (k in 0:5) {
+  v_correct   <- rep(0, 24); v_correct[4 * k + c(1, 3)]   <- c(1, -1)
+  v_incorrect <- rep(0, 24); v_incorrect[4 * k + c(2, 4)] <- c(1, -1)
+  large_vs_small[[paste0(stage_names[k + 1], ": Correct advice")]]   <- v_correct
+  large_vs_small[[paste0(stage_names[k + 1], ": Incorrect advice")]] <- v_incorrect
+}
+
+make_contrast_table(contrast(acc_m2_em, method = large_vs_small, adjust = "bonferroni"))
+```
+
+**Table S24.** Mean accuracy and between-subject SEs by advice correctness, drop condition and
+reliability stage.
+
+```{r tableS24}
+print_desc(get_MSEs_bs(set2, "correct", "participant",
+                       c("advice_correctness", "drop_condition", "stage")))
+```
+
+Other descriptive statistics (accuracy, within-subject SEs):
+
+```{r set2-acc-desc}
+print_desc(get_MSEs_ws(set2, "correct", "participant", c("advice_correctness", "stage")), digits = 3)
+print_desc(get_MSEs_ws(set2, "correct", "participant", "advice_correctness"), digits = 3)
+```
+
+## 5.2 RTs (correct responses)
+
+```{r set2-rt-model}
+set2_correct <- set2 %>% filter(correct)
+
+rt_m2 <- lmer(log(RT) ~ stage * advice_correctness * drop_condition + (1 | participant),
+              data = set2_correct)
+
+qqnorm(resid(rt_m2)); qqline(resid(rt_m2))
+```
+
+**Table S25.** Wald chi-square tests for RTs.
+
+```{r tableS25}
+make_model_table(Anova(rt_m2, type = "II"))
+```
+
+**Table S26.** Follow-up contrasts for the main effect of reliability stage on RTs.
+
+```{r tableS26}
+rt_m2_stage_em <- emmeans(rt_m2, specs = ~ stage, weights = "cells")
+make_contrast_table(contrast(rt_m2_stage_em, method = "pairwise", adjust = "bonferroni"))
+```
+
+**Table S27.** Follow-up contrasts for the reliability stage × advice correctness interaction on RTs.
+
+```{r tableS27}
+rt_m2_advice_stage_em <- emmeans(rt_m2, specs = ~ advice_correctness * stage, weights = "cells")
+rt_m2_advice_effects  <- contrast(rt_m2_advice_stage_em, method = advice_effect_by_stage)
+
+make_contrast_table(contrast(rt_m2_advice_effects, "pairwise", adjust = "bonferroni"))
+```
+
+**Table S28.** Follow-up contrasts for the reliability stage × drop condition interaction on RTs:
+each pairwise stage difference compared between the large- and small-drop conditions.
+
+```{r tableS28}
+rt_m2_stage_drop_em <- emmeans(rt_m2, specs = ~ stage * drop_condition, weights = "cells")
+
+make_contrast_table(contrast(rt_m2_stage_drop_em, interaction = c("pairwise", "pairwise"),
+                             adjust = "bonferroni"))
+```
+
+**Table S29.** Mean RTs and between-subject SEs by drop condition and reliability stage.
+
+```{r tableS29}
+print_desc(get_MSEs_bs(set2_correct, "RT", "participant", c("drop_condition", "stage")))
+```
+
+Other descriptive statistics (RT, within-subject SEs):
+
+```{r set2-rt-desc}
+print_desc(get_MSEs_ws(set2_correct, "RT", "participant", c("advice_correctness", "stage")))
+print_desc(get_MSEs_ws(set2_correct, "RT", "participant", "advice_correctness"))
+print_desc(get_MSEs_ws(set2_correct, "RT", "participant", "stage"))
+```
+
+## 5.3 Figure 12: Accuracy (Top) and RTs (Bottom) as a Function of Reliability Stage and Advice Correctness, Shown Separately for Drop Conditions
+
+Automation block only. Because drop condition is a between-subjects factor, error bars are
+between-subject SEs.
+
+```{r figure12, fig.width = 18, fig.height = 12}
+add_stage_labels <- function(d) {
+  d %>%
+    mutate(
+      advice_correctness = factor(advice_correctness,
+                                  levels = c("Correct advice", "Incorrect advice"),
+                                  labels = c("Correct", "Incorrect")),
+      drop_rel   = if_else(drop_condition == "Large Drop", "50%", "70%"),
+      stage_name = sub(" ", "\n", as.character(stage)),
+      stage_rel  = if_else(grepl("Drop", stage), drop_rel, "90%"),
+      stage_label = paste0(stage_name, "\n(", stage_rel, ")"),
+      stage_label = factor(stage_label, levels = unique(stage_label[order(stage, drop_condition)]))
+    )
+}
+
+fig12_acc_data <- get_MSEs_bs(set2, "correct", "participant",
+                              c("stage", "drop_condition", "advice_correctness")) %>%
+  add_stage_labels()
+fig12_rt_data  <- get_MSEs_bs(set2_correct, "RT", "participant",
+                              c("stage", "drop_condition", "advice_correctness")) %>%
+  add_stage_labels()
+
+drop_facets <- list(
+  facet_grid(. ~ drop_condition, scales = "free_x", space = "free_x"),
+  theme(strip.text = element_text(size = plot_text_size, colour = "black"))
+)
+
+fig12_acc <- ggplot(fig12_acc_data, aes(stage_label, mean)) +
+  geoms_style("advice_correctness") +
+  labs(x = NULL, y = "Accuracy",
+       col = "Advice Correctness", shape = "Advice Correctness") +
+  coord_cartesian(ylim = c(0.4, 1)) +
+  gg_set + drop_facets +
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank())
+
+fig12_rt <- ggplot(fig12_rt_data, aes(stage_label, mean)) +
+  geoms_style("advice_correctness") +
+  labs(x = "Reliability Stage", y = "Response Time (s)",
+       col = "Advice Correctness", shape = "Advice Correctness") +
+  coord_cartesian(ylim = c(1.8, 3.5)) +
+  gg_set + drop_facets +
+  theme(axis.text.x = element_text(size = 20, lineheight = 0.9, colour = "black"))
+
+figure12 <- fig12_acc / fig12_rt +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "top")
+
+figure12
+ggsave("figures/Figure12_acc_RT_by_stage_drop.png", figure12,
+       width = 18, height = 12, dpi = 300)
+```

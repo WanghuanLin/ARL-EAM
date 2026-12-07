@@ -1,0 +1,12 @@
+# Fitted samplers and posterior predictives (created by StudyX/modeling/run_models.R;
+# too large for the repository)
+Study*/modeling/samples/*.RData
+
+# Knitted reports (reproducible by knitting the R Markdown files)
+*.html
+*_files/
+
+# R session files
+.Rhistory
+.RData
+.Rproj.user/

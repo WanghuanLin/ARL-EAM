@@ -1,0 +1,301 @@
+---
+title: "Individual differences in adaptation (Studies 1 and 2)"
+output:
+  html_document:
+    toc: true
+---
+
+This document reproduces the participant-level model comparison (Table S30) and
+Figures S2 and S3 of the supplementary materials.
+
+Each participant is assigned to the model with the lowest participant-level DIC
+among the four hierarchical fits of their study. Participants from both studies
+are then pooled within each model subgroup, and their observed data are compared
+with the predictions of their own best-fitting model. Only automation blocks are
+used, and the first 20 trials of each reliability phase are excluded.
+
+**Before running this file**, run `run_models.R` in `Study1/modeling/` and
+`Study2/modeling/`. It creates the inputs used here: the fitted samplers
+(`samples/sampler_<model>.RData`) and the posterior predictives
+(`samples/pp_<model>_trialwisePar.RData`) of each study.
+
+**Outputs**
+
+- `results/`: participant-level DICs of the four models in each study
+  (`subject_DIC_study1.rds`, `subject_DIC_study2.rds`).
+- `figures/`: Figures S2 and S3.
+
+# Setup
+
+```{r setup}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+
+library(EMC2)
+library(dplyr)
+library(purrr)
+library(ggplot2)
+
+# Study folders (full paths without "..", which keeps file paths short enough for Windows)
+project_dir <- dirname(getwd())
+study_dirs  <- c("Study 1" = file.path(project_dir, "Study1", "modeling"),
+                 "Study 2" = file.path(project_dir, "Study2", "modeling"))
+
+model_order  <- c("NoL", "Ex", "Inh", "ExInh")
+model_labels <- c(NoL = "No-learning", Ex = "Ex-learning",
+                  Inh = "Inh-learning", ExInh = "ExInh-learning")
+
+# Number of trials excluded at the start of each reliability phase
+n_drop <- 20
+
+fig_dir <- "figures"
+dir.create(fig_dir, showWarnings = FALSE)
+dir.create("results", showWarnings = FALSE)
+```
+
+# Participant-level model comparison
+
+The participant-level DICs of the four models are computed from the fitted
+samplers of each study and saved in `results/`. This takes several hours per
+study. If the output file of a study already exists, it is read instead of being
+recomputed; delete it to recompute.
+
+```{r subject-dic}
+# File names of the fitted samplers, in the order NoL, Ex, Inh, ExInh
+sampler_names <- c(NoL = "nolearning", Ex = "adapt_onEx",
+                   Inh = "adapt_onInh", ExInh = "adapt_onExinh")
+
+subject_dic_file <- function(study) {
+  file.path("results", paste0("subject_DIC_", tolower(gsub(" ", "", study)), ".rds"))
+}
+
+for (study in names(study_dirs)) {
+  out_file <- subject_dic_file(study)
+  if (file.exists(out_file)) next
+  fits <- lapply(sampler_names, function(m) {
+    get(load(file.path(study_dirs[[study]], "samples", paste0("sampler_", m, ".RData"))))
+  })
+  saveRDS(compare_subject(fits), out_file)
+  rm(fits)
+  invisible(gc())   # free memory: the samplers are large
+}
+```
+
+# Best-fitting model per participant (Table S30)
+
+```{r best-model}
+# compare_subject() returns one data frame per participant, with rows in the
+# order of the fits supplied (NoL, Ex, Inh, ExInh).
+best_model_one_study <- function(study) {
+  subject_DIC <- readRDS(subject_dic_file(study))
+  imap_dfr(subject_DIC, function(d, subject) {
+    d$model <- model_order
+    d$subjects <- as.character(subject)
+    d
+  }) %>%
+    group_by(subjects) %>%
+    slice_max(order_by = wDIC, n = 1, with_ties = FALSE) %>%
+    ungroup() %>%
+    transmute(study = study, subjects, best_model = model)
+}
+
+best_model <- map_dfr(names(study_dirs), best_model_one_study)
+
+table7 <- best_model %>%
+  count(study, best_model) %>%
+  group_by(study) %>%
+  mutate(percent = round(100 * n / sum(n))) %>%
+  ungroup() %>%
+  mutate(best_model = factor(best_model, model_order, model_labels[model_order])) %>%
+  arrange(study, best_model)
+table7
+```
+
+# Data preparation
+
+```{r helpers}
+# Observed data and posterior predictions of one model
+load_pp_dat <- function(path) {
+  e <- new.env()
+  load(path, envir = e)
+  pp <- e$pp
+  attr(pp, "trialwise_parameters") <- NULL
+  list(pp = as.data.frame(pp), dat = as.data.frame(e$dat))
+}
+
+# Reliability phase of each trial (Initial / Drop / Recovery).
+# Study 1: the phase is numbered from the switches in block reliability (relblock)
+#          within each automation block of each session.
+# Study 2: the data contain the phase (PRE / DROP / POST).
+add_phase <- function(df, study, is_pp) {
+  if (study == "Study 2") {
+    return(mutate(df, phase = factor(as.character(phase), c("PRE", "DROP", "POST"),
+                                     c("Initial", "Drop", "Recovery"))))
+  }
+  group_vars <- c("subjects", "sess", "cond", if (is_pp) "postn")
+  df %>%
+    group_by(across(all_of(group_vars))) %>%
+    arrange(trialnum, .by_group = TRUE) %>%
+    mutate(
+      run_id = case_when(
+        cond == "MANUAL" ~ 0L,
+        cond == "AUTO" ~ cumsum(relblock != lag(relblock, default = first(relblock))) + 1L
+      ),
+      phase = case_when(
+        cond == "MANUAL" ~ "Manual",
+        run_id == 1L ~ "Initial",
+        run_id == 2L ~ "Drop",
+        run_id == 3L ~ "Recovery"
+      ),
+      phase = factor(phase, c("Manual", "Initial", "Drop", "Recovery"))
+    ) %>%
+    ungroup()
+}
+
+# Keep automation-block trials after the first n_drop trials of each reliability phase
+drop_first_phase_trials <- function(df, study, is_pp) {
+  group_vars <- c("subjects", if (study == "Study 1") "sess", "cond", "phase",
+                  if (is_pp) "postn")
+  df %>%
+    group_by(across(all_of(group_vars))) %>%
+    arrange(trialnum, .by_group = TRUE) %>%
+    mutate(phase_trial = row_number()) %>%
+    ungroup() %>%
+    filter(phase %in% c("Initial", "Drop", "Recovery"), phase_trial > n_drop)
+}
+
+# Observed or simulated data of one subgroup in one study
+prepare_subgroup <- function(df, ids, study, is_pp = FALSE) {
+  df %>%
+    mutate(subjects = as.character(subjects)) %>%
+    filter(subjects %in% ids) %>%
+    add_phase(study, is_pp) %>%
+    drop_first_phase_trials(study, is_pp) %>%
+    mutate(
+      study = study,
+      subjects = paste(study, subjects, sep = "_"),   # participant numbers overlap across studies
+      phase = factor(as.character(phase), c("Initial", "Drop", "Recovery")),
+      human_correct = toupper(as.character(S)) == toupper(as.character(R)),
+      advice = factor(if_else(failtrial == "nonf", "Correct Advice", "Incorrect Advice"),
+                      c("Correct Advice", "Incorrect Advice")),
+      congruency = factor(if_else((failtrial == "nonf") == human_correct, "Congruent", "Incongruent"),
+                          c("Congruent", "Incongruent"))
+    ) %>%
+    select(any_of(c("postn", "study", "subjects", "phase", "advice", "congruency",
+                    "human_correct", "rt")))
+}
+```
+
+```{r load}
+subgroup_dat <- list()
+subgroup_pp  <- list()
+
+for (m in model_order) {
+  for (study in names(study_dirs)) {
+    ids <- best_model %>% filter(study == !!study, best_model == m) %>% pull(subjects)
+    loaded <- load_pp_dat(file.path(study_dirs[[study]], "samples",
+                                    paste0("pp_", m, "_trialwisePar.RData")))
+
+    subgroup_dat[[m]] <- bind_rows(subgroup_dat[[m]],
+                                   prepare_subgroup(loaded$dat, ids, study))
+    subgroup_pp[[m]]  <- bind_rows(subgroup_pp[[m]],
+                                   prepare_subgroup(loaded$pp, ids, study, is_pp = TRUE))
+    rm(loaded)
+    invisible(gc())
+  }
+}
+```
+
+# Summaries
+
+```{r summaries}
+# Observed statistic and posterior mean / 95% CI of the predicted statistic, pooled
+# over all trials of the participants in each subgroup
+summarise_subgroup <- function(m, facs, stat_fn) {
+  model_stat <- subgroup_pp[[m]] %>%
+    group_by(across(all_of(c("postn", facs)))) %>%
+    summarise(value = stat_fn(pick(everything())), .groups = "drop") %>%
+    group_by(across(all_of(facs))) %>%
+    summarise(
+      postmn_stat = mean(value, na.rm = TRUE),
+      lower = quantile(value, 0.025, na.rm = TRUE),
+      upper = quantile(value, 0.975, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  data_stat <- subgroup_dat[[m]] %>%
+    group_by(across(all_of(facs))) %>%
+    summarise(stat_dat = stat_fn(pick(everything())), .groups = "drop")
+
+  left_join(model_stat, data_stat, by = facs) %>%
+    mutate(model = factor(model_labels[[m]], levels = model_labels[model_order]))
+}
+
+acc_subgroups <- map_dfr(model_order, summarise_subgroup,
+                         facs = c("phase", "advice"),
+                         stat_fn = function(x) mean(x$human_correct, na.rm = TRUE))
+
+rt_subgroups <- map_dfr(model_order, summarise_subgroup,
+                        facs = c("phase", "congruency"),
+                        stat_fn = function(x) mean(x$rt, na.rm = TRUE))
+```
+
+# Figures S2 and S3
+
+```{r figures}
+subgroup_theme <- theme_bw(base_size = 18) +
+  theme(
+    panel.grid = element_blank(),
+    panel.grid.major.y = element_line(colour = "grey85", linewidth = 0.4),
+    panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.55),
+    strip.background = element_rect(fill = "grey95", colour = "black", linewidth = 0.55),
+    strip.text = element_text(size = 17, colour = "black"),
+    strip.text.y = element_text(angle = -90),
+    axis.title = element_text(size = 20, colour = "black"),
+    axis.text = element_text(size = 16, colour = "black"),
+    panel.spacing.x = grid::unit(0.9, "lines"),
+    panel.spacing.y = grid::unit(1.0, "lines"),
+    plot.margin = margin(8, 10, 8, 8)
+  )
+
+# Model predictions: black points, lines and 95% CIs; observed data: white circles
+model_geom <- list(
+  geom_line(linewidth = 0.75, colour = "black", na.rm = TRUE),
+  geom_point(size = 2.5, colour = "black", na.rm = TRUE),
+  geom_errorbar(aes(ymin = lower, ymax = upper), width = 0.10, linewidth = 0.65,
+                colour = "black", na.rm = TRUE),
+  geom_point(aes(y = stat_dat), shape = 21, size = 3.0, stroke = 0.75, fill = "white",
+             colour = "black", na.rm = TRUE)
+)
+
+# Figure S2: accuracy by advice correctness
+figureS2 <- ggplot(acc_subgroups, aes(phase, postmn_stat, group = advice)) +
+  model_geom +
+  facet_grid(model ~ advice) +
+  scale_y_continuous(breaks = scales::breaks_pretty(n = 6),
+                     expand = expansion(mult = c(0.08, 0.06))) +
+  labs(x = NULL, y = "Accuracy") +
+  subgroup_theme
+
+figureS2
+ggsave(file.path(fig_dir, "FigureS2_ACC_subgroup_study1and2.png"), figureS2,
+       width = 9, height = 8.5, dpi = 300)
+
+# Figure S3: mean RT by congruency with the advice
+figureS3 <- ggplot(rt_subgroups, aes(phase, postmn_stat, group = 1)) +
+  model_geom +
+  facet_grid(model ~ congruency) +
+  scale_y_continuous(breaks = scales::breaks_pretty(n = 5),
+                     expand = expansion(mult = c(0.05, 0.08))) +
+  labs(x = NULL, y = "Mean RT (s)") +
+  subgroup_theme
+
+figureS3
+ggsave(file.path(fig_dir, "FigureS3_RT_subgroup_study1and2.png"), figureS3,
+       width = 8, height = 9.5, dpi = 300)
+```
+
+# Session information
+
+```{r session-info}
+sessionInfo()
+```

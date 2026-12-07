@@ -1,0 +1,1461 @@
+---
+title: "Study 2: model-based analyses"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+---
+
+This document reproduces the model-based results of Study 2 in *A computational
+model of how humans adaptively use automated decision aids*, in the order they
+appear in the manuscript.
+
+**Before running this file**, run `run_models.R` in this folder. It creates and
+fits the four models and simulates their posterior predictives, saving the fitted
+samplers (`samples/sampler_<model>.RData`) and the posterior predictives
+(`samples/pp_<model>_trialwisePar.RData`) that this document reads.
+
+All paths are relative to this folder (`Study2/modeling/`). The analyses
+require the development version of EMC2 provided in
+`EMC2_3.4.1.tar.gz` (see the README in the repository root).
+
+**Outputs**
+
+- `figures/`: figures of this study.
+- `../../FigureS1/FigureS1_data_study2.csv`: values plotted in Figure S1.
+
+# Setup
+
+```{r setup}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+
+library(EMC2)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(purrr)
+library(stringr)
+library(readr)
+library(ggplot2)
+library(patchwork)
+library(plausiblecor)   # install from GitHub: remotes::install_github("frankhezemans/plausiblecor")
+
+# Fitted samplers of the four models
+samplers <- c(
+  NoL   = "samples/sampler_nolearning.RData",
+  Ex    = "samples/sampler_adapt_onEx.RData",
+  Inh   = "samples/sampler_adapt_onInh.RData",
+  ExInh = "samples/sampler_adapt_onExinh.RData"
+)
+
+fig_dir <- "figures"
+dir.create(fig_dir, showWarnings = FALSE)
+
+# Contrast matrices used by the model designs (created by R/1-specify_contrasts.R)
+load("img/exinhcm.RData")
+load("img/svexinhcm.RData")
+
+# Load the emc object saved in an .RData file
+load_emc <- function(path) get(load(path))
+
+# Prepare the trialwise parameters returned by predict() for merging with the
+# predictions: drop the identifier columns that the predictions already contain,
+# and name the learned reliability (the Q value of the delta rule) `v_SlRex_autorel`.
+tidy_trialwise <- function(pp) {
+  attr(pp, "trialwise_parameters") <- lapply(
+    attr(pp, "trialwise_parameters"),
+    function(x) {
+      x <- x[, !colnames(x) %in% c("subjects", "trials"), drop = FALSE]
+      colnames(x)[colnames(x) == "k2.autorel.Qvalue"] <- "v_SlRex_autorel"
+      x
+    }
+  )
+  pp
+}
+
+```
+
+# 1. Convergence and prior–posterior contraction
+
+`summary()` reports the posterior quantiles, R-hat and effective sample size of
+the population-mean parameters. `plot_pars()` plots their prior and posterior
+densities, which were inspected to confirm posterior contraction.
+
+```{r convergence}
+for (model in names(samplers)) {
+  emc <- load_emc(samplers[[model]])
+  summary(emc, selection = "mu")   # prints posterior quantiles, R-hat and ESS
+  plot_pars(emc, selection = "mu")
+  rm(emc)
+  gc()   # free memory: the samplers are large
+}
+```
+
+# 2. Model comparison (Table 5)
+
+```{r study2-model-comparison}
+fits <- lapply(samplers, load_emc)
+
+conditional_DIC <- compare(fits, BayesFactor = FALSE)
+conditional_DIC %>%
+  select(-c(wDIC, wBPIC, EffectiveN, meanD, Dmean, minD)) %>%
+  arrange(DIC)
+
+# Table 5: DIC relative to the best model
+round(conditional_DIC["DIC"] - min(conditional_DIC$DIC))
+
+rm(fits)
+invisible(gc())
+```
+
+# 3. Model performance (Figures 13 and 14, Figure S1)
+
+```{r study2-fit-1}
+pp_data_path <- "samples/pp_Ex_trialwisePar.RData"
+
+paper_base_size <- 18
+paper_axis_title_size <- 18
+paper_axis_text_size <- 16
+paper_axis_text_small_size <- 10
+paper_strip_text_size <- 18
+paper_legend_text_size <- 15
+paper_legend_title_size <- 15
+
+paper_theme_elements <- theme(
+  text = element_text(size = paper_base_size),
+  axis.title = element_text(size = paper_axis_title_size),
+  axis.text = element_text(size = paper_axis_text_size, colour = "black"),
+  legend.title = element_text(size = paper_legend_title_size),
+  legend.text = element_text(size = paper_legend_text_size),
+  strip.text = element_text(size = paper_strip_text_size),
+  strip.background = element_rect(fill = "grey95", colour = "black"),
+  panel.grid = element_blank(),
+  panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.6),
+  plot.title = element_text(hjust = 0.5, size = paper_axis_title_size),
+  plot.tag = element_text(size = paper_axis_title_size, face = "bold")
+)
+
+tight_y_scale <- scale_y_continuous(expand = expansion(mult = c(0.12, 0.08)))
+hide_x_axis <- theme(
+  axis.title.x = element_blank(),
+  axis.text.x = element_blank(),
+  axis.ticks.x = element_blank()
+)
+hide_x_strips <- theme(
+  strip.text.x = element_blank(),
+  strip.background.x = element_blank()
+)
+
+load(pp_data_path)
+
+attr(pp, "trialwise_parameters") <- NULL
+gc()
+```
+
+**Prepare observed and predicted data**
+
+```{r study2-fit-2}
+colnames(dat)[colnames(dat) == "S"] <- "Stimulus"
+colnames(pp)[colnames(pp) == "S"] <- "Stimulus"
+colnames(dat)[colnames(dat) == "cond"] <- "Condition"
+colnames(pp)[colnames(pp) == "cond"] <- "Condition"
+colnames(dat)[colnames(dat) == "failtrial"] <- "Automation Correctness"
+colnames(pp)[colnames(pp) == "failtrial"] <- "Automation Correctness"
+
+dat <- dat %>%
+  mutate(
+    relblock = factor(relblock, levels = c("HIGH", "LOW", "MANUAL"), labels = c("High", "Low", "Manual")),
+    Stimulus = factor(Stimulus, levels = c("c", "n"), labels = c("Conflict", "Non-conflict")),
+    Condition = factor(Condition, levels = c("MANUAL", "AUTO"), labels = c("Manual", "Automation")),
+    `Automation Correctness` = factor(
+      `Automation Correctness`,
+      levels = c("nonf", "fail"),
+      labels = c("Automation Correct", "Automation Incorrect")
+    ),
+    auto_trial = factor(
+      case_when(
+        Condition == "Manual" ~ "Manual",
+        Condition == "Automation" & `Automation Correctness` == "Automation Correct" ~ "Correct Advice",
+        Condition == "Automation" & `Automation Correctness` == "Automation Incorrect" ~ "Incorrect Advice"
+      ),
+      levels = c("Correct Advice", "Incorrect Advice", "Manual")
+    ),
+    phase = factor(phase, levels = c("PRE", "DROP", "POST"), labels = c("Initial", "Drop", "Recovery")),
+    drop_cond = factor(drop_cond, levels = c("Large", "Small"), labels = c("Large Drop", "Small Drop"))
+  )
+
+pp <- pp %>%
+  mutate(
+    relblock = factor(relblock, levels = c("HIGH", "LOW", "MANUAL"), labels = c("High", "Low", "Manual")),
+    Stimulus = factor(Stimulus, levels = c("c", "n"), labels = c("Conflict", "Non-conflict")),
+    Condition = factor(Condition, levels = c("MANUAL", "AUTO"), labels = c("Manual", "Automation")),
+    `Automation Correctness` = factor(
+      `Automation Correctness`,
+      levels = c("nonf", "fail"),
+      labels = c("Automation Correct", "Automation Incorrect")
+    ),
+    auto_trial = factor(
+      case_when(
+        Condition == "Manual" ~ "Manual",
+        Condition == "Automation" & `Automation Correctness` == "Automation Correct" ~ "Correct Advice",
+        Condition == "Automation" & `Automation Correctness` == "Automation Incorrect" ~ "Incorrect Advice"
+      ),
+      levels = c("Correct Advice", "Incorrect Advice", "Manual")
+    ),
+    phase = factor(phase, levels = c("PRE", "DROP", "POST"), labels = c("Initial", "Drop", "Recovery")),
+    drop_cond = factor(drop_cond, levels = c("Large", "Small"), labels = c("Large Drop", "Small Drop"))
+  )
+
+scorerel <- function(phase) {
+  count <- c(1)
+  for (i in 2:length(phase)) {
+    if (phase[i] == phase[i - 1]) {
+      count <- c(count, count[i - 1] + 1)
+    } else {
+      count <- c(count, 1)
+    }
+  }
+  count
+}
+
+dat <- dat %>%
+  group_by(subjects) %>%
+  mutate(relcount = scorerel(phase), relgroup = cut_interval(relcount, length = 20)) %>%
+  ungroup()
+
+pp <- pp %>%
+  group_by(subjects, postn) %>%
+  mutate(relcount = scorerel(phase), relgroup = cut_interval(relcount, length = 20)) %>%
+  ungroup()
+```
+
+**Summary functions**
+
+```{r study2-fit-3}
+acc_fun <- function(Stimulus, R) {
+  mean(toupper(substr(Stimulus, 1, 1)) == R)
+}
+
+corRT_fun <- function(Stimulus, R, rt) {
+  mean(rt[toupper(substr(Stimulus, 1, 1)) == R])
+}
+
+errRT_fun <- function(Stimulus, R, rt) {
+  mean(rt[toupper(substr(Stimulus, 1, 1)) != R])
+}
+
+corRT_fn_list <- c(
+  function(Stimulus, R, rt) {
+    quantile(rt[toupper(substr(Stimulus, 1, 1)) == R], probs = 0.1, na.rm = TRUE)
+  },
+  function(Stimulus, R, rt) {
+    quantile(rt[toupper(substr(Stimulus, 1, 1)) == R], probs = 0.5, na.rm = TRUE)
+  },
+  function(Stimulus, R, rt) {
+    quantile(rt[toupper(substr(Stimulus, 1, 1)) == R], probs = 0.9, na.rm = TRUE)
+  }
+)
+
+errRT_fn_list <- c(
+  function(Stimulus, R, rt) {
+    quantile(rt[toupper(substr(Stimulus, 1, 1)) != R], probs = 0.1, na.rm = TRUE)
+  },
+  function(Stimulus, R, rt) {
+    quantile(rt[toupper(substr(Stimulus, 1, 1)) != R], probs = 0.5, na.rm = TRUE)
+  },
+  function(Stimulus, R, rt) {
+    quantile(rt[toupper(substr(Stimulus, 1, 1)) != R], probs = 0.9, na.rm = TRUE)
+  }
+)
+
+stat_col_list <- list(c("Stimulus", "R", "rt"), c("Stimulus", "R", "rt"), c("Stimulus", "R", "rt"))
+stat_fn_names <- c("0.1", "0.5", "0.9")
+
+calc_stat_postfit <- function(dat, pp, facs, stat_fn, stat_cols) {
+  model_stat <- pp %>%
+    group_by(across(all_of(c("postn", facs)))) %>%
+    summarise(poststat = stat_fn(!!!syms(stat_cols)), .groups = "drop") %>%
+    group_by(across(all_of(facs))) %>%
+    summarise(
+      postmn_stat = mean(poststat, na.rm = TRUE),
+      lower = quantile(poststat, prob = 0.025, na.rm = TRUE),
+      upper = quantile(poststat, prob = 0.975, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  data_stat <- dat %>%
+    group_by(across(all_of(facs))) %>%
+    summarise(stat = stat_fn(!!!syms(stat_cols)), .groups = "drop")
+
+  full_join(model_stat, data_stat, by = facs)
+}
+
+stack_stat_postfits <- function(dat, pp, facs, stat_fn_list, stat_col_list, stat_fn_names) {
+  stats <- vector("list", length(stat_fn_list))
+  for (i in seq_along(stat_fn_list)) {
+    stats[[i]] <- calc_stat_postfit(
+      dat,
+      pp,
+      facs = facs,
+      stat_fn = stat_fn_list[[i]],
+      stat_cols = stat_col_list[[i]]
+    )
+    stats[[i]]$nam <- stat_fn_names[i]
+  }
+  bind_rows(stats)
+}
+
+phase_axis_size <- 24
+status_cols <- c("Automation Correct" = "#953984", "Automation Incorrect" = "#FFC82D")
+data_source_shapes <- c("Observed Data" = 21, "Predicted Data" = 16)
+rel_real_data_shapes <- c(" " = 21)
+data_source_shape_guide <- guide_legend(
+  order = 2,
+  override.aes = list(
+    size = 7,
+    stroke = 0.8
+  )
+)
+
+rel_real_data_guide <- guide_legend(
+  order = 1,
+  title.position = "left",
+  direction = "horizontal",
+  override.aes = list(
+    colour = "grey50",
+    fill = "white",
+    size = 7,
+    stroke = 0.8
+  )
+)
+rel_predicted_data_guide <- guide_legend(
+  order = 2,
+  title.position = "left",
+  direction = "horizontal",
+  override.aes = list(
+    shape = 16,
+    size = 7,
+    stroke = 0.8
+  )
+)
+
+draw_key_predicted_shade <- function(data, params, size) {
+  colour <- if ("colour" %in% names(data) && !is.na(data$colour)) data$colour else "black"
+  fill <- if ("fill" %in% names(data) && !is.na(data$fill)) data$fill else colour
+  shape <- if ("shape" %in% names(data) && !is.na(data$shape)) data$shape else 16
+
+  grid::gTree(children = grid::gList(
+    grid::rectGrob(
+      0.5,
+      0.5,
+      width = 0.78,
+      height = 0.58,
+      gp = grid::gpar(fill = grDevices::adjustcolor(fill, alpha.f = 0.28), col = NA)
+    ),
+    grid::pointsGrob(
+      0.5,
+      0.5,
+      pch = shape,
+      gp = grid::gpar(col = colour, fill = colour, fontsize = 17)
+    )
+  ))
+}
+
+pd <- position_dodge2(width = 0.6, padding = 0.3)
+```
+
+**Figure 13: reliability phase by automation status**
+
+```{r study2-fit-4}
+acc_phase_df <- calc_stat_postfit(
+  dat,
+  pp,
+  facs = c("phase", "auto_trial"),
+  stat_fn = acc_fun,
+  stat_cols = c("Stimulus", "R")
+)
+
+p_phase_acc <- acc_phase_df %>%
+  ggplot(aes(phase, postmn_stat)) +
+  geom_point(aes(shape = "Predicted Data"), size = 7, colour = "black", fill = "black") +
+  geom_errorbar(aes(ymax = upper, ymin = lower), width = 0.5, linewidth = 1) +
+  geom_point(aes(y = stat, shape = "Observed Data"), size = 7, stroke = 0.8, colour = "grey50", fill = "white") +
+  facet_grid(. ~ auto_trial, scales = "free_x", space = "free_x") +
+  scale_shape_manual(name = NULL, values = data_source_shapes, breaks = names(data_source_shapes)) +
+  guides(shape = data_source_shape_guide) +
+  labs(x = "Reliability Phase", y = "Accuracy") +
+  theme_bw() +
+  scale_y_continuous(expand = expansion(mult = c(0.12, 0.08))) +
+  paper_theme_elements +
+  theme(
+    legend.position = "top",
+    axis.title.x = element_text(size = phase_axis_size),
+    axis.title.y = element_text(size = phase_axis_size),
+    axis.text.x = element_text(size = phase_axis_size),
+    axis.text.y = element_text(size = phase_axis_size),
+    strip.text.x = element_text(size = phase_axis_size),
+    panel.grid = element_blank()
+  )
+
+rt_phase_df <- stack_stat_postfits(
+  dat,
+  pp,
+  facs = c("phase", "auto_trial"),
+  corRT_fn_list,
+  stat_col_list,
+  stat_fn_names
+)
+
+p_phase_rt <- rt_phase_df %>%
+  ggplot(aes(phase, postmn_stat)) +
+  geom_point(aes(shape = "Predicted Data"), size = 7, colour = "black", fill = "black") +
+  geom_errorbar(aes(ymax = upper, ymin = lower), width = 0.5, linewidth = 1) +
+  geom_point(aes(y = stat, shape = "Observed Data"), size = 7, stroke = 0.8, colour = "grey50", fill = "white") +
+  facet_grid(. ~ auto_trial, scales = "free_x", space = "free_x") +
+  scale_shape_manual(name = NULL, values = data_source_shapes, breaks = names(data_source_shapes)) +
+  guides(shape = data_source_shape_guide) +
+  labs(x = "Reliability Phase", y = "Correct RT(s)") +
+  theme_bw() +
+  scale_y_continuous(expand = expansion(mult = c(0.12, 0.08))) +
+  paper_theme_elements +
+  theme(
+    legend.position = "top",
+    axis.title.x = element_text(size = phase_axis_size),
+    axis.title.y = element_text(size = phase_axis_size),
+    axis.text.x = element_text(size = phase_axis_size),
+    axis.text.y = element_text(size = phase_axis_size),
+    strip.text.x = element_text(size = phase_axis_size),
+    panel.grid = element_blank()
+  )
+
+ert_phase_df <- stack_stat_postfits(
+  dat,
+  pp,
+  facs = c("phase", "auto_trial"),
+  errRT_fn_list,
+  stat_col_list,
+  stat_fn_names
+)
+
+p_phase_ert <- ert_phase_df %>%
+  ggplot(aes(phase, postmn_stat)) +
+  geom_point(aes(shape = "Predicted Data"), size = 7, colour = "black", fill = "black") +
+  geom_errorbar(aes(ymax = upper, ymin = lower), width = 0.5, linewidth = 1) +
+  geom_point(aes(y = stat, shape = "Observed Data"), size = 7, stroke = 0.8, colour = "grey50", fill = "white") +
+  facet_grid(. ~ auto_trial, scales = "free_x", space = "free_x") +
+  scale_shape_manual(name = NULL, values = data_source_shapes, breaks = names(data_source_shapes)) +
+  guides(shape = data_source_shape_guide) +
+  labs(x = "Reliability Phase", y = "Error RT(s)") +
+  theme_bw() +
+  scale_y_continuous(expand = expansion(mult = c(0.12, 0.08))) +
+  paper_theme_elements +
+  theme(
+    legend.position = "top",
+    axis.title.x = element_text(size = phase_axis_size),
+    axis.title.y = element_text(size = phase_axis_size),
+    axis.text.x = element_text(size = phase_axis_size),
+    axis.text.y = element_text(size = phase_axis_size),
+    strip.text.x = element_text(size = phase_axis_size),
+    panel.grid = element_blank()
+  )
+
+figure_phase_status <- (
+  p_phase_acc + labs(x = NULL) + hide_x_axis
+) / (
+  p_phase_rt + labs(x = NULL) + hide_x_axis + hide_x_strips
+) / (
+  p_phase_ert + hide_x_strips
+) +
+  plot_layout(heights = c(1, 1, 1), guides = "collect") &
+  theme(legend.position = "top", legend.text = element_text(size = 24), legend.title = element_text(size = 24), legend.key.size = grid::unit(1.2, "lines"))
+
+ggsave(
+  file.path(fig_dir, "Figure_phase_auto_status_combined.png"),
+  plot = figure_phase_status,
+  width = 12,
+  height = 11,
+  dpi = 300
+)
+```
+
+**Figure 14: 20-trial reliability bins**
+
+```{r study2-fit-5}
+auto_dat <- dat %>% filter(Condition == "Automation")
+auto_pp <- pp %>% filter(Condition == "Automation")
+
+acc_rel_df <- calc_stat_postfit(
+  auto_dat,
+  auto_pp,
+  facs = c("relgroup", "Automation Correctness", "drop_cond", "phase"),
+  stat_fn = acc_fun,
+  stat_cols = c("Stimulus", "R")
+)
+
+p_rel_acc <- acc_rel_df %>%
+  ggplot(aes(
+    relgroup,
+    postmn_stat,
+    colour = `Automation Correctness`,
+    group = `Automation Correctness`,
+    fill = `Automation Correctness`
+  )) +
+  geom_point(position = pd, size = 3.8, stroke = 0.7, shape = 16, key_glyph = draw_key_predicted_shade) +
+  geom_crossbar(aes(ymin = lower, ymax = upper, y = postmn_stat), position = pd, width = 0.6, alpha = 0.3, colour = NA) +
+  geom_point(aes(y = stat, shape = " "), position = pd, size = 3, stroke = 0.8, alpha = 0.85, colour = "grey50", fill = "white") +
+  facet_grid(drop_cond ~ phase, scales = "free_x", space = "free_x") +
+  scale_color_manual(name = "Predicted Data", values = status_cols,
+                     labels = c("Correct Advice", "Incorrect Advice")) +
+  scale_fill_manual(name = "Predicted Data", values = status_cols) +
+  scale_shape_manual(name = "Observed Data", values = rel_real_data_shapes, breaks = names(rel_real_data_shapes), labels = "") +
+  guides(
+    colour = rel_predicted_data_guide,
+    fill = "none",
+    shape = rel_real_data_guide
+  ) +
+  labs(x = "20-Trial Reliability Bin", y = "Accuracy") +
+  theme_bw(base_size = 16) +
+  tight_y_scale +
+  paper_theme_elements +
+  theme(
+    legend.position = "top",
+    axis.title.x = element_text(size = phase_axis_size),
+    axis.title.y = element_text(size = phase_axis_size),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = paper_axis_text_small_size),
+    strip.text.x = element_text(size = phase_axis_size),
+    panel.spacing.x = grid::unit(8, "pt"),
+    panel.spacing.y = grid::unit(10, "pt"),
+    plot.margin = margin(t = 10, r = 5.5, b = 20, l = 5.5)
+  )
+
+rt_rel_df <- calc_stat_postfit(
+  auto_dat,
+  auto_pp,
+  facs = c("relgroup", "Automation Correctness", "drop_cond", "phase"),
+  stat_fn = corRT_fun,
+  stat_cols = c("Stimulus", "R", "rt")
+)
+
+p_rel_rt <- rt_rel_df %>%
+  ggplot(aes(
+    relgroup,
+    postmn_stat,
+    colour = `Automation Correctness`,
+    group = `Automation Correctness`,
+    fill = `Automation Correctness`
+  )) +
+  geom_point(position = pd, size = 3.8, stroke = 0.7, shape = 16, key_glyph = draw_key_predicted_shade) +
+  geom_crossbar(aes(ymin = lower, ymax = upper, y = postmn_stat), position = pd, width = 0.45, alpha = 0.3, colour = NA) +
+  geom_point(aes(y = stat, shape = " "), position = pd, size = 3, stroke = 0.8, alpha = 0.85, colour = "grey50", fill = "white") +
+  facet_grid(drop_cond ~ phase, scales = "free_x", space = "free_x") +
+  scale_color_manual(name = "Predicted Data", values = status_cols,
+                     labels = c("Correct Advice", "Incorrect Advice")) +
+  scale_fill_manual(name = "Predicted Data", values = status_cols) +
+  scale_shape_manual(name = "Observed Data", values = rel_real_data_shapes, breaks = names(rel_real_data_shapes), labels = "") +
+  guides(
+    colour = rel_predicted_data_guide,
+    fill = "none",
+    shape = rel_real_data_guide
+  ) +
+  labs(x = "20-Trial Reliability Bin", y = "Correct RT(s)") +
+  theme_bw(base_size = 16) +
+  tight_y_scale +
+  paper_theme_elements +
+  theme(
+    legend.position = "top",
+    axis.title.x = element_text(size = phase_axis_size),
+    axis.title.y = element_text(size = phase_axis_size),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = paper_axis_text_small_size),
+    strip.text.x = element_text(size = phase_axis_size),
+    panel.spacing.x = grid::unit(8, "pt"),
+    panel.spacing.y = grid::unit(10, "pt"),
+    plot.margin = margin(t = 20, r = 5.5, b = 20, l = 5.5)
+  )
+
+ert_rel_df <- calc_stat_postfit(
+  auto_dat,
+  auto_pp,
+  facs = c("relgroup", "Automation Correctness", "drop_cond", "phase"),
+  stat_fn = errRT_fun,
+  stat_cols = c("Stimulus", "R", "rt")
+)
+
+p_rel_ert <- ert_rel_df %>%
+  ggplot(aes(
+    relgroup,
+    postmn_stat,
+    colour = `Automation Correctness`,
+    group = `Automation Correctness`,
+    fill = `Automation Correctness`
+  )) +
+  geom_point(position = pd, size = 3.8, stroke = 0.7, shape = 16, na.rm = TRUE, key_glyph = draw_key_predicted_shade) +
+  geom_crossbar(aes(ymin = lower, ymax = upper, y = postmn_stat), position = pd, width = 0.45, alpha = 0.3, colour = NA, na.rm = TRUE) +
+  geom_point(aes(y = stat, shape = " "), position = pd, size = 3, stroke = 0.8, alpha = 0.85, colour = "grey50", fill = "white", na.rm = TRUE) +
+  facet_grid(drop_cond ~ phase, scales = "free_x", space = "free_x") +
+  scale_color_manual(name = "Predicted Data", values = status_cols,
+                     labels = c("Correct Advice", "Incorrect Advice")) +
+  scale_fill_manual(name = "Predicted Data", values = status_cols) +
+  scale_shape_manual(name = "Observed Data", values = rel_real_data_shapes, breaks = names(rel_real_data_shapes), labels = "") +
+  guides(
+    colour = rel_predicted_data_guide,
+    fill = "none",
+    shape = rel_real_data_guide
+  ) +
+  labs(x = "20-Trial Reliability Bin", y = "Error RT(s)") +
+  theme_bw(base_size = 16) +
+  tight_y_scale +
+  paper_theme_elements +
+  theme(
+    legend.position = "top",
+    axis.title.x = element_text(size = phase_axis_size),
+    axis.title.y = element_text(size = phase_axis_size),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = paper_axis_text_small_size),
+    strip.text.x = element_text(size = phase_axis_size),
+    panel.spacing.x = grid::unit(8, "pt"),
+    panel.spacing.y = grid::unit(10, "pt"),
+    plot.margin = margin(t = 20, r = 5.5, b = 10, l = 5.5)
+  )
+
+figure_relgroup_status <- (
+  p_rel_acc + labs(x = NULL) + hide_x_axis
+) / (
+  p_rel_rt + labs(x = NULL) + hide_x_axis + hide_x_strips
+) / (
+  p_rel_ert + hide_x_strips
+) +
+  plot_layout(heights = c(1, 1, 1), guides = "collect") &
+  theme(
+    legend.position = "top",
+    legend.box = "vertical",
+    legend.justification = "center",
+    legend.text = element_text(size = 24),
+    legend.title = element_text(size = 24)
+  )
+
+ggsave(
+  file.path(fig_dir, "Figure_relgroup_auto_status_combined.png"),
+  plot = figure_relgroup_status,
+  width = 12,
+  height = 13,
+  dpi = 300
+)
+```
+
+**Data for Figure S1**
+
+Figure S1 shows both studies together and is drawn by `FigureS1/FigureS1.R`.
+This chunk saves the Study 2 values it needs: mean accuracy and mean correct RT
+(RTs between 0.2 and 7 s) by stimulus type and automation status.
+
+```{r study2-figS1-data}
+correct_rt_mean_fun <- function(Stimulus, R, rt) {
+  correct <- toupper(substr(Stimulus, 1, 1)) == R
+  mean(rt[correct], na.rm = TRUE)
+}
+
+dat_rt <- filter(dat, rt > 0.2, rt <= 7)
+pp_rt  <- filter(pp,  rt > 0.2, rt <= 7)
+
+figS1_data <- bind_rows(
+  Accuracy = calc_stat_postfit(dat, pp, facs = c("Stimulus", "auto_trial"),
+                               stat_fn = acc_fun, stat_cols = c("Stimulus", "R")),
+  RT       = calc_stat_postfit(dat_rt, pp_rt, facs = c("Stimulus", "auto_trial"),
+                               stat_fn = correct_rt_mean_fun, stat_cols = c("Stimulus", "R", "rt")),
+  .id = "measure"
+)
+
+write.csv(figS1_data, "../../FigureS1/FigureS1_data_study2.csv", row.names = FALSE)
+
+rm(pp, dat, auto_pp, auto_dat, pp_rt, dat_rt)
+gc()   # free memory: the posterior predictives are large
+```
+
+# 4. Parameter inference (Table 6)
+
+## Population-mean parameters
+
+```{r study2-pars-1}
+emc <- load_emc(samplers[["Ex"]])
+set.seed(1234)
+
+# posterior draws of population-mean parameters
+params <- as.data.frame(
+  get_pars(emc, selection = "mu", merge_chains = TRUE)$mu[[1]]
+)
+
+params_long <- params %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "name",
+    values_to = "value"
+  ) %>%
+  mutate(
+    transform = case_when(
+      name == "alpha" ~ "probit",
+      name %in% c("A", "t0", "B.w", "B.d_ed") ~ "log",
+      grepl("^sv_", name) ~ "log",
+      grepl("\\.w$", name) ~ "log",
+      TRUE ~ "identity"
+    ),
+    value_nat = case_when(
+      transform == "log"    ~ exp(value),
+      transform == "probit" ~ pnorm(value),
+      TRUE                  ~ value
+    )
+  )
+
+param_summaries <- params_long %>%
+  group_by(name, transform) %>%
+  summarize(
+    mn   = mean(value_nat, na.rm = TRUE),
+    p025 = quantile(value_nat, probs = 0.025, na.rm = TRUE),
+    p975 = quantile(value_nat, probs = 0.975, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    across(c(mn, p025, p975), ~ round(.x, 2))
+  )
+
+print(param_summaries, n = Inf)
+```
+
+## Bayes factors
+
+```{r study2-bf-1}
+emc <- load_emc(samplers[["Ex"]])
+
+set.seed(1234)
+# Matching accumulator: v for conflict > v for non-conflict
+v_Match_cC_nN <- credible(emc, x_fun = function(d) d["v_SlRMcC"]-d["v_SlRMnN"])
+v_Match_cC_nN_SD <- hypothesis(emc, fun = function(d) d["v_SlRMcC"]-d["v_SlRMnN"],  do_plot = F)
+round(v_Match_cC_nN_SD,2)
+
+set.seed(1234)
+# Mismatching accumulator: v for non-conflict > v for conflict
+v_MIS_nC_cN <- credible(emc, x_fun = function(d) d["v_SlRMnC"]-d["v_SlRMcN"])
+v_MIS_nC_cN_SD <- hypothesis(emc, fun = function(d) d["v_SlRMnC"]-d["v_SlRMcN"],  do_plot = F)
+round(v_MIS_nC_cN_SD,2)
+```
+
+**Inhibition effect**
+
+```{r study2-bf-2}
+set.seed(1234)
+inh <- credible(x = emc, x_name = "v_SlRinh")
+
+inh_SD <- hypothesis(emc, parameter="v_SlRinh",  do_plot = F)
+
+round(inh_SD,2)
+
+# sv multiplier for the matching accumulator: is log sv > 0?
+set.seed(1234)
+sv_match <- credible(
+  x = emc,
+  x_fun = function(d) d["sv_lMTRUE"],
+  alternative = "greater"
+)
+
+set.seed(1234)
+sv_match_SD <- hypothesis(
+  emc,
+  fun=function(d) d["sv_lMTRUE"],
+  do_plot = F)
+
+round(sv_match_SD,2)
+
+# sv multiplier for excitation: is log sv > 0?
+set.seed(1234)
+sv_ex <- credible(
+  x = emc,
+  x_fun = function(d) d["sv_svSlRex"],
+  alternative = "greater")
+
+set.seed(1234)
+sv_ex_SD <- hypothesis(
+  emc,
+  fun = function(d) d["sv_svSlRex"],
+  do_plot = F)
+
+round(sv_ex_SD,2)
+
+# sv multiplier for inhibition: is log sv > 0?
+set.seed(1234)
+sv_inh <- credible(
+  x = emc,
+  x_fun = function(d) d["sv_svSlRinh"],
+  alternative = "greater")
+
+set.seed(1234)
+sv_inh_SD <- hypothesis(
+  emc,
+  fun = function(d) d["sv_svSlRinh"],
+  do_plot = F)
+
+round(sv_inh_SD,2)
+```
+
+**Threshold effects**
+
+```{r study2-bf-3}
+set.seed(1234)
+# Threshold intercept (B_int)
+B_int <- credible(x = emc, x_fun = function(d) d["B"])
+set.seed(1234)
+B_int_SD <- hypothesis(emc, fun = function(d) d["B"],  do_plot = F)
+
+round(B_int_SD,2)
+
+set.seed(1234)
+# "B_condAUTO": main effect of automation blocks (as compared with manual blocks)
+B_AUTO <- credible(x = emc, x_fun = function(d) d["B_condAUTO"])
+set.seed(1234)
+B_AUTO_SD <- hypothesis(emc, fun = function(d) d["B_condAUTO"],  do_plot = F)
+
+round(B_AUTO_SD,2)
+
+set.seed(1234)
+# "B_lRN": main effect of the non-conflict accumulator (as compared with conflict)
+B_nonconf <- credible(emc, x_fun = function(d) d["B_lRN"])
+set.seed(1234)
+B_nonconf_SD <- hypothesis(emc, fun= function(d) d["B_lRN"],  do_plot = F)
+
+round(B_nonconf_SD,2)
+
+set.seed(1234)
+# interaction "B_lRN:condAUTO": AUTO(N-C) - MANUAL(N-C)
+B_interaction <- credible(emc, x_fun = function(d) d["B_lRN:condAUTO"])
+set.seed(1234)
+B_interaction_SD <- hypothesis(emc, fun = function(d) d["B_lRN:condAUTO"],  do_plot = F)
+
+round(B_interaction_SD,2)
+
+rm(emc, params, params_long)
+gc()   # free memory: the samplers are large
+```
+
+# 5. Dynamics of learning and adaptation (Figures 15 and 16)
+
+```{r study2-dynamics-1}
+pp_data_path <- "samples/pp_Ex_trialwisePar.RData"
+
+paper_base_size <- 18
+paper_axis_title_size <- 18
+paper_axis_text_size <- 16
+paper_axis_text_small_size <- 10
+paper_strip_text_size <- 18
+paper_legend_text_size <- 15
+paper_legend_title_size <- 15
+
+paper_theme_elements <- theme(
+  text = element_text(size = paper_base_size),
+  axis.title = element_text(size = paper_axis_title_size),
+  axis.text = element_text(size = paper_axis_text_size, colour = "black"),
+  legend.title = element_text(size = paper_legend_title_size),
+  legend.text = element_text(size = paper_legend_text_size),
+  strip.text = element_text(size = paper_strip_text_size),
+  strip.background = element_rect(fill = "grey95", colour = "black"),
+  panel.grid = element_blank(),
+  panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.6),
+  plot.title = element_text(hjust = 0.5, size = paper_axis_title_size),
+  plot.tag = element_text(size = paper_axis_title_size, face = "bold")
+)
+
+tight_y_scale <- scale_y_continuous(expand = expansion(mult = c(0.04, 0.08)))
+
+load(pp_data_path)
+
+pp <- tidy_trialwise(pp)
+tpars_list <- attr(pp, "trialwise_parameters")
+attr(pp, "trialwise_parameters") <- NULL
+rm(dat)
+gc()
+
+combine_pp_tpars <- function(pp, tpars_list) {
+  n_post <- length(tpars_list)
+  keep_cols <- c(
+    "postn", "subjects", "cond", "phase", "failtrial", "trialnum",
+    "S", "R", "rt", "drop_cond"
+  )
+  combined <- vector("list", n_post)
+
+  for (i in seq_len(n_post)) {
+    message("Combining posterior sample ", i, " of ", n_post)
+    pp_i <- pp[pp$postn == i, keep_cols, drop = FALSE]
+    tpars_i <- tpars_list[[i]]
+
+    pp_rep <- pp_i[rep(seq_len(nrow(pp_i)), each = 2), , drop = FALSE]
+    combined[[i]] <- cbind(pp_rep, tpars_i)
+    combined[[i]]$accumulator <- factor(rep(c("C", "N"), nrow(pp_i)), levels = c("C", "N"))
+  }
+
+  bind_rows(combined)
+}
+
+get_stats <- function(dat, facs, stat_cols, stat_fn = mean) {
+  dat %>%
+    group_by(across(all_of(c("postn", facs)))) %>%
+    summarise(
+      poststat = stat_fn(!!!syms(stat_cols)),
+      .groups = "drop"
+    ) %>%
+    group_by(across(all_of(facs))) %>%
+    summarise(
+      stat_mean = mean(poststat, na.rm = TRUE),
+      stat_lower = quantile(poststat, 0.025, na.rm = TRUE),
+      stat_upper = quantile(poststat, 0.975, na.rm = TRUE),
+      .groups = "drop"
+    )
+}
+
+combined_all <- combine_pp_tpars(pp, tpars_list)
+rm(pp, tpars_list)
+gc()
+
+combined_all <- combined_all %>%
+  mutate(
+    phase = factor(
+      phase,
+      levels = c("PRE", "DROP", "POST"),
+      labels = c("Initial", "Drop", "Recovery")
+    ),
+    drop_cond = factor(
+      drop_cond,
+      levels = c("Large", "Small"),
+      labels = c("Large Drop", "Small Drop")
+    )
+  )
+```
+
+**Thresholds across trials, by block order**
+
+```{r study2-dynamics-2}
+combined_all <- combined_all %>%
+  mutate(
+    subjects_num = as.numeric(as.character(subjects)),
+    group_id = ceiling(subjects_num / 4),
+    block_order = ifelse(group_id %% 2 == 1, 1L, 2L)
+  )
+
+threshold_stat_overall <- get_stats(
+  dat = combined_all,
+  facs = c("trialnum", "block_order", "cond"),
+  stat_cols = "B",
+  stat_fn = mean
+) %>%
+  mutate(
+    blocknumber = case_when(
+      block_order == 1 & cond == "MANUAL" ~ "Block 1",
+      block_order == 1 & cond == "AUTO" ~ "Block 2",
+      block_order == 2 & cond == "AUTO" ~ "Block 1",
+      block_order == 2 & cond == "MANUAL" ~ "Block 2",
+      TRUE ~ NA_character_
+    ),
+    panel = factor(blocknumber, levels = c("Block 1", "Block 2")),
+    block_order_lab = factor(
+      block_order,
+      levels = c(1, 2),
+      labels = c("Block order 1", "Block order 2")
+    ),
+    cond = factor(
+      cond,
+      levels = c("AUTO", "MANUAL"),
+      labels = c("Automation", "Manual")
+    )
+  )
+
+panel_cond <- threshold_stat_overall %>%
+  filter(!is.na(panel)) %>%
+  distinct(block_order_lab, panel, cond) %>%
+  mutate(
+    trialnum = -Inf,
+    stat_mean = Inf
+  )
+
+plot_threshold_blockorder <- ggplot(
+  threshold_stat_overall %>% filter(!is.na(panel)),
+  aes(x = trialnum, y = stat_mean, group = 1)
+) +
+  geom_ribbon(
+    aes(ymin = stat_lower, ymax = stat_upper),
+    alpha = 0.18,
+    fill = "grey70",
+    colour = NA
+  ) +
+  geom_line(linewidth = 1.05, colour = "black") +
+  geom_text(
+    data = panel_cond,
+    aes(x = trialnum, y = stat_mean, label = cond),
+    inherit.aes = FALSE,
+    hjust = -0.05,
+    vjust = 1.25,
+    fontface = "bold",
+    size = 6
+  ) +
+  facet_grid(
+    block_order_lab ~ panel,
+    scales = "free_x",
+    space = "free_x"
+  ) +
+  coord_cartesian(clip = "off") +
+  scale_x_continuous(
+    breaks = c(1, 580),
+    labels = c("1", "580")
+  ) +
+  labs(
+    x = "Trial number",
+    y = expression(Threshold~(italic(B)[italic(t)]))
+  ) +
+  theme_bw(base_size = paper_base_size) +
+  paper_theme_elements +
+  theme(
+    strip.text.x = element_blank(),
+    strip.background.x = element_blank(),
+    strip.text.y = element_text(size = 22, face = "bold", colour = "black"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20, colour = "black"),
+    panel.spacing.x = grid::unit(0.55, "lines"),
+    panel.spacing.y = grid::unit(0.75, "lines"),
+    legend.position = "none",
+    plot.title.position = "plot"
+  )
+
+ggsave(
+  file.path(fig_dir, "Trialwise_threshold_blockorder.png"),
+  plot = plot_threshold_blockorder,
+  width = 11,
+  height = 6.5,
+  dpi = 300
+)
+
+auto_dat <- combined_all %>%
+  filter(cond == "AUTO") %>%
+  mutate(
+    Auto_advice = case_when(
+      failtrial == "nonf" & S == "c" ~ "C",
+      failtrial == "nonf" & S == "n" ~ "N",
+      failtrial == "fail" & S == "c" ~ "N",
+      failtrial == "fail" & S == "n" ~ "C",
+      TRUE ~ NA_character_
+    ),
+    Auto_effect = if_else(Auto_advice == accumulator, "Ex", "Inh"),
+    param_label = paste0("v_", S, accumulator)
+  )
+
+manual_baseline <- combined_all %>%
+  filter(cond == "MANUAL") %>%
+  mutate(param_label = paste0("v_", S, accumulator)) %>%
+  group_by(param_label, postn, subjects) %>%
+  summarise(v_manual = mean(v, na.rm = TRUE), .groups = "drop")
+
+auto_dat <- auto_dat %>%
+  left_join(manual_baseline, by = join_by(param_label, subjects, postn)) %>%
+  mutate(
+    ex_inh_value = case_when(
+      Auto_effect == "Ex" ~ v - v_manual,
+      Auto_effect == "Inh" ~ v_manual - v,
+      TRUE ~ NA_real_
+    )
+  )
+
+rm(combined_all, manual_baseline)
+gc()
+
+early_bg <- tibble(xmin = c(1, 220, 360), xmax = c(110, 290, 470))
+late_bg <- tibble(xmin = c(110, 290, 470), xmax = c(220, 360, 580))
+
+effect_cols <- c("Excitation" = "#E78AC3", "Inhibition" = "#8DA0CB")
+drop_cols <- c("Large Drop" = "#436d22", "Small Drop" = "#93a7aa")
+
+q_summary_drop <- get_stats(
+  dat = auto_dat,
+  facs = c("trialnum", "drop_cond"),
+  stat_cols = "v_SlRex_autorel",
+  stat_fn = mean
+)
+
+line_col <- "grey40"
+line_w <- 0.75
+
+plot_Q_drop <- ggplot(
+  q_summary_drop,
+  aes(x = trialnum, y = stat_mean, color = drop_cond, fill = drop_cond)
+) +
+  geom_rect(
+    data = early_bg,
+    aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf),
+    inherit.aes = FALSE,
+    fill = "#F8F8F8",
+    alpha = 0.8,
+    color = NA
+  ) +
+  geom_rect(
+    data = late_bg,
+    aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf),
+    inherit.aes = FALSE,
+    fill = "#EEEEEE",
+    alpha = 0.8,
+    color = NA
+  ) +
+  geom_ribbon(aes(ymin = stat_lower, ymax = stat_upper), alpha = 0.25, color = NA) +
+  geom_line(linewidth = 0.75) +
+  geom_segment(
+    aes(x = 1, xend = 220, y = 0.9, yend = 0.9, linetype = "True reliability"),
+    color = line_col,
+    linewidth = line_w
+  ) +
+  geom_segment(
+    aes(x = 221, xend = 360, y = 0.7, yend = 0.7, linetype = "True reliability"),
+    color = line_col,
+    linewidth = line_w
+  ) +
+  geom_segment(
+    aes(x = 221, xend = 360, y = 0.5, yend = 0.5, linetype = "True reliability"),
+    color = line_col,
+    linewidth = line_w
+  ) +
+  geom_segment(
+    aes(x = 361, xend = 580, y = 0.9, yend = 0.9, linetype = "True reliability"),
+    color = line_col,
+    linewidth = line_w
+  ) +
+  geom_segment(
+    aes(x = 221, xend = 221, y = 0.9, yend = 0.5),
+    linetype = 2,
+    color = line_col,
+    linewidth = line_w
+  ) +
+  geom_segment(
+    aes(x = 361, xend = 361, y = 0.9, yend = 0.5),
+    linetype = 2,
+    color = line_col,
+    linewidth = line_w
+  ) +
+  scale_x_continuous(
+    breaks = c(110, 290, 470),
+    labels = c("Initial", "Drop", "Recovery")
+  ) +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, by = 0.2)) +
+  scale_color_manual(name = "Estimated reliability", values = drop_cols) +
+  scale_fill_manual(name = "Estimated reliability", values = drop_cols) +
+  scale_linetype_manual(name = NULL, values = c("True reliability" = "dashed")) +
+  labs(
+    x = NULL,
+    y = expression(Estimated~reliability~(italic(R)[italic(t)])),
+    title = expression(bold("A. Estimated Reliability (") * italic(R)[italic(t)] * bold(")"))
+  ) +
+  theme_minimal(base_size = 16) +
+  paper_theme_elements +
+  theme(
+    axis.title.y = element_blank(),
+    axis.text.x = element_text(size = paper_axis_text_size),
+    legend.position = "top",
+    plot.title = element_text(hjust = 0, size = paper_axis_title_size),
+    plot.title.position = "plot",
+    panel.grid = element_blank(),
+    plot.margin = margin(t = 10, r = 5.5, b = 22, l = 5.5)
+  )
+
+exinh_summary_drop <- get_stats(
+  dat = auto_dat,
+  facs = c("trialnum", "Auto_effect", "drop_cond"),
+  stat_cols = "ex_inh_value",
+  stat_fn = mean
+) %>%
+  mutate(
+    Auto_effect = factor(Auto_effect, levels = c("Ex", "Inh"), labels = c("Excitation", "Inhibition")),
+    drop_cond = factor(drop_cond, levels = c("Large Drop", "Small Drop"))
+  )
+
+plot_exinh_drop <- ggplot(
+  exinh_summary_drop,
+  aes(x = trialnum, y = stat_mean, color = Auto_effect, fill = Auto_effect)
+) +
+  geom_rect(
+    data = early_bg,
+    aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf),
+    inherit.aes = FALSE,
+    fill = "#F8F8F8",
+    alpha = 0.8,
+    color = NA
+  ) +
+  geom_rect(
+    data = late_bg,
+    aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf),
+    inherit.aes = FALSE,
+    fill = "#EEEEEE",
+    alpha = 0.8,
+    color = NA
+  ) +
+  geom_ribbon(aes(ymin = stat_lower, ymax = stat_upper), alpha = 0.18, color = NA) +
+  geom_line(linewidth = 1.2) +
+  facet_wrap(~ drop_cond, ncol = 2) +
+  scale_x_continuous(
+    breaks = c(110, 290, 470),
+    labels = c("Initial", "Drop", "Recovery")
+  ) +
+  scale_color_manual(values = effect_cols) +
+  scale_fill_manual(values = effect_cols) +
+  labs(
+    x = NULL,
+    y = "Automation-use effect",
+    color = "Effect type",
+    fill = "Effect type",
+    title = expression(bold("B. Automation-use Effect by Drop Condition"))
+  ) +
+  theme_minimal(base_size = 16) +
+  tight_y_scale +
+  paper_theme_elements +
+  theme(
+    axis.title.y = element_blank(),
+    axis.text.x = element_text(size = paper_axis_text_size),
+    legend.position = "top",
+    plot.title = element_text(hjust = 0, size = paper_axis_title_size, face = "bold"),
+    plot.title.position = "plot",
+    panel.grid = element_blank(),
+    plot.margin = margin(t = 22, r = 5.5, b = 22, l = 5.5)
+  )
+
+# Trust score = mean of the answered items (Q1-Q6) of the trust questionnaire
+trust_df <- read_csv("data/Trust.csv", show_col_types = FALSE) %>%
+  mutate(
+    s = as.character(Participant_ID),
+    Trust = rowMeans(across(Q1:Q6), na.rm = TRUE)
+  ) %>%
+  filter(s %in% as.character(unique(auto_dat$subjects))) %>%
+  mutate(Trust_group = ifelse(Trust >= median(Trust), "High trust", "Low trust"))
+
+auto_dat_trust <- auto_dat %>%
+  mutate(subjects = as.character(subjects)) %>%
+  left_join(trust_df %>% select(s, Trust_group), by = c("subjects" = "s"))
+
+exinh_summary_trust <- get_stats(
+  dat = auto_dat_trust,
+  facs = c("trialnum", "Auto_effect", "Trust_group"),
+  stat_cols = "ex_inh_value",
+  stat_fn = mean
+) %>%
+  mutate(
+    Auto_effect = factor(Auto_effect, levels = c("Ex", "Inh"), labels = c("Excitation", "Inhibition")),
+    Trust_group = factor(Trust_group, levels = c("High trust", "Low trust"))
+  )
+
+plot_exinh_trust <- ggplot(
+  exinh_summary_trust,
+  aes(x = trialnum, y = stat_mean, color = Auto_effect, fill = Auto_effect)
+) +
+  geom_rect(
+    data = early_bg,
+    aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf),
+    inherit.aes = FALSE,
+    fill = "#F8F8F8",
+    alpha = 0.8,
+    color = NA
+  ) +
+  geom_rect(
+    data = late_bg,
+    aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf),
+    inherit.aes = FALSE,
+    fill = "#EEEEEE",
+    alpha = 0.8,
+    color = NA
+  ) +
+  geom_ribbon(aes(ymin = stat_lower, ymax = stat_upper), alpha = 0.18, color = NA) +
+  geom_line(linewidth = 1.2) +
+  facet_wrap(~ Trust_group, ncol = 2) +
+  scale_x_continuous(
+    breaks = c(110, 290, 470),
+    labels = c("Initial", "Drop", "Recovery")
+  ) +
+  scale_color_manual(values = effect_cols) +
+  scale_fill_manual(values = effect_cols) +
+  labs(
+    x = NULL,
+    y = "Automation-use effect",
+    color = "Effect type",
+    fill = "Effect type",
+    title = expression(bold("C. Automation-use Effect by Trust Level"))
+  ) +
+  theme_minimal(base_size = 16) +
+  tight_y_scale +
+  paper_theme_elements +
+  theme(
+    axis.title.y = element_blank(),
+    axis.text.x = element_text(size = paper_axis_text_size),
+    legend.position = "top",
+    plot.title = element_text(hjust = 0, size = paper_axis_title_size, face = "bold"),
+    plot.title.position = "plot",
+    panel.grid = element_blank(),
+    plot.margin = margin(t = 22, r = 5.5, b = 10, l = 5.5)
+  )
+
+figure_dynamic_combined <- (
+  plot_Q_drop
+) / (
+  plot_exinh_drop
+) / (
+  plot_exinh_trust
+) +
+  plot_layout(heights = c(1, 1, 1), guides = "keep")
+
+ggsave(
+  file.path(fig_dir, "Figure_dynamic_Q_Ex_effect_trust_combined.png"),
+  plot = figure_dynamic_combined,
+  width = 12,
+  height = 12,
+  dpi = 300
+)
+
+save(
+  threshold_stat_overall,
+  q_summary_drop,
+  exinh_summary_drop,
+  exinh_summary_trust,
+  file = file.path(fig_dir, "Figure_dynamic_Q_Ex_effect_trust_combined_data.RData")
+)
+
+rm(auto_dat, auto_dat_trust)
+gc()   # free memory: the posterior predictives are large
+```
+
+# 6. Trust and automation use
+
+```{r study2-trust-1}
+study <- "Study 2"
+seed <- 20260909L
+set.seed(seed)
+
+load("samples/pp_Ex_trialwisePar.RData")
+tpars <- attr(pp, "trialwise_parameters")
+
+subj <- sort(unique(as.character(pp$subjects)))
+
+# Trust score = mean of the answered items (Q1-Q6) of the trust questionnaire
+trust_df <- read.csv("data/Trust.csv") %>%
+  mutate(
+    subjects = as.character(Participant_ID),
+    Trust = rowMeans(across(Q1:Q6), na.rm = TRUE)
+  ) %>%
+  filter(subjects %in% subj) %>%
+  select(subjects, Trust) %>%
+  arrange(match(subjects, subj))
+
+# Convert trialwise posterior accumulation rates into plausiblecor format.
+# For each posterior draw and subject:
+#   averaged_excitation = mean(AUTO advised-accumulator v - MANUAL baseline v)
+#   averaged_inhibition = mean(MANUAL baseline v - AUTO non-advised-accumulator v)
+get_average_effects_one_draw <- function(draw_id) {
+  p <- pp %>%
+    filter(postn == draw_id) %>%
+    select(subjects, postn, cond, S, failtrial) %>%
+    mutate(subjects = as.character(subjects))
+
+  tp <- tpars[[draw_id]]
+
+  x <- p[rep(seq_len(nrow(p)), each = 2L), ]
+  x$accumulator <- rep(c("C", "N"), nrow(p))
+  x$v <- as.numeric(tp[, "v"])
+  x$param_label <- paste0("v_", x$S, x$accumulator)
+
+  manual <- x %>%
+    filter(cond == "MANUAL") %>%
+    group_by(param_label, postn, subjects) %>%
+    summarise(v_manual = mean(v), .groups = "drop")
+
+  auto <- x %>%
+    filter(cond == "AUTO") %>%
+    mutate(
+      Auto_advice = case_when(
+        failtrial == "nonf" & S == "c" ~ "C",
+        failtrial == "nonf" & S == "n" ~ "N",
+        failtrial == "fail" & S == "c" ~ "N",
+        failtrial == "fail" & S == "n" ~ "C"
+      ),
+      Auto_effect = if_else(Auto_advice == accumulator, "Ex", "Inh")
+    ) %>%
+    left_join(manual, by = c("param_label", "subjects", "postn")) %>%
+    mutate(
+      effect_value = if_else(
+        Auto_effect == "Ex",
+        v - v_manual,
+        v_manual - v
+      )
+    )
+
+  auto %>%
+    group_by(subjects, postn, Auto_effect) %>%
+    summarise(effect_value = mean(effect_value), .groups = "drop") %>%
+    pivot_wider(
+      names_from = Auto_effect,
+      values_from = effect_value
+    ) %>%
+    transmute(
+      subjects,
+      .draw = postn,
+      averaged_excitation = Ex,
+      averaged_inhibition = Inh
+    )
+}
+
+corplausible_effects <- bind_rows(
+  lapply(sort(unique(pp$postn)), get_average_effects_one_draw)
+) %>%
+  left_join(trust_df, by = "subjects")
+
+cor_inh_trust <- run_plausible_cor(
+  parameter = "averaged_inhibition",
+  covariate = "Trust",
+  mcmc_data = corplausible_effects,
+  covariate_data = trust_df
+)
+
+cor_ex_trust <- run_plausible_cor(
+  parameter = "averaged_excitation",
+  covariate = "Trust",
+  mcmc_data = corplausible_effects,
+  covariate_data = trust_df
+)
+
+trust_cor_results <- list(
+  averaged_inhibition = cor_inh_trust,
+  averaged_excitation = cor_ex_trust
+)
+
+trust_cor_summaries <- bind_rows(lapply(names(trust_cor_results), function(x) {
+  summary_x <- as.data.frame(summarise_plausible_cor(
+    trust_cor_results[[x]],
+    posterior_grid_spacing = 1e-5,
+    point_interval_args = list(
+      point_method = "mean",
+      interval_method = "hdci",
+      interval_width = 0.95
+    )
+  ))
+
+  data.frame(
+    study = study,
+    model = "Ex",
+    parameter = x,
+    covariate = "Trust",
+    n = nrow(trust_df),
+    interval = "95% HDCI",
+    grid_spacing = 1e-5,
+    seed = seed,
+    summary_x[summary_x$type == "population", ],
+    row.names = NULL,
+    check.names = FALSE
+  )
+}))
+
+print(trust_cor_summaries, digits = 8)
+
+
+```
+
+# Session information
+
+```{r session-info}
+sessionInfo()
+
+rm(pp, dat, tpars, corplausible_effects)
+gc()   # free memory: the posterior predictives are large
+```
